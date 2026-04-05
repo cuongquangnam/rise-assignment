@@ -1,0 +1,10 @@
+[workspace]
+members = [
+  "crates/rise-common",
+  "crates/rise-indexer",
+  "crates/rise-rpc",
+]
+resolver = "2"
+
+
+
