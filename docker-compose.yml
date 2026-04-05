@@ -1,0 +1,42 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: rise
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/init-db.sql:/docker-entrypoint-initdb.d/00-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d rise"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  indexer:
+    build: .
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/rise
+      RISE_HTTP_RPC: https://testnet.riselabs.xyz
+      RISE_SHREDS_WS: wss://testnet.riselabs.xyz/ws
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  rpc:
+    build: .
+    restart: unless-stopped
+    command: ["rise-rpc", "--listen", "0.0.0.0:8545"]
+    ports:
+      - "8545:8545"
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/rise
+      RISE_HTTP_RPC: https://testnet.riselabs.xyz
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:

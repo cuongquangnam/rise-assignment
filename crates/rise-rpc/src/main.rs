@@ -2,13 +2,47 @@ use axum::response::IntoResponse;
 use axum::response::Response;
 use axum::{extract::State, routing::post, Json, Router};
 use moka::future::Cache;
-use rise_common::{JsonRpcRequest, JsonRpcResponse};
+use rise_common::{database_url, JsonRpcRequest, JsonRpcResponse};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use tokio_postgres::Client;
 use tokio_postgres::NoTls;
 use tracing::info;
 
+const TRANSACTION_BY_HASH_RESPONSE_FIELDS: [&str; 14] = [
+    "blockHash",
+    "blockNumber",
+    "from",
+    "gas",
+    "gasPrice",
+    "hash",
+    "input",
+    "nonce",
+    "to",
+    "transactionIndex",
+    "value",
+    "v",
+    "r",
+    "s",
+];
+
+const TRANSACTION_RECEIPT_RESPONSE_FIELDS: [&str; 15] = [
+    "type",
+    "status",
+    "cumulativeGasUsed",
+    "logs",
+    "logsBloom",
+    "transactionHash",
+    "transactionIndex",
+    "blockHash",
+    "blockNumber",
+    "gasUsed",
+    "effectiveGasPrice",
+    "blobGasUsed",
+    "from",
+    "to",
+    "contractAddress",
+];
 #[derive(Clone)]
 struct AppState {
     upstream: String,
@@ -89,7 +123,10 @@ async fn get_tx_from_db(
     Ok(result.get(0).map(|row| row.to_owned()))
 }
 
-async fn get_receipt_from_db(client: &Client, tx_hash: &str) -> anyhow::Result<Option<Value>> {
+async fn get_receipt_response_from_db(
+    client: &Client,
+    tx_hash: &str,
+) -> anyhow::Result<Option<Value>> {
     let transaction_result = get_tx_from_db(client, tx_hash).await?;
     let logs_result = client
         .query(
@@ -107,50 +144,57 @@ async fn get_receipt_from_db(client: &Client, tx_hash: &str) -> anyhow::Result<O
     } else {
         let mut transaction = transaction.unwrap();
         /*
-
-               "address": "0xa9f8ec6c787208235aec7c6af50f1cfce10319fb",
-               "topics": [
-                   "0xf7b18698806ec4ab9851e42e979093cc480295ec9e0caf87a2c95f6abf4a86ed",
-                   "0x0000000000000000000000006b3cb699940a1a1814c71b8260a01eac86f26572",
-                   "0x0000000000000000000000000000000000000000000000000000000000000008"
-               ],
-               "data": "0xa11392ad776598cdca9497ec46a0d47087f3dd2d8e9e57acf34aaf727cdf860e",
-               "blockHash": "0x8dc45d6ef30510d569781168369a1661084368553e017abfcc401b4e3e8f4e6c",
-               "blockNumber": "0x266b80c",
-               "blockTimestamp": "0x69d21284",
-               "transactionHash": "0xfc9587a60247efa28906838cbbdf8e883c9607ec086bf97453441892b00f851f",
-               "transactionIndex": "0xc",
-               "logIndex": "0x1c",
-               "removed": false
+          // example log
+          "address": "0xa9f8ec6c787208235aec7c6af50f1cfce10319fb",
+          "topics": [
+              "0xf7b18698806ec4ab9851e42e979093cc480295ec9e0caf87a2c95f6abf4a86ed",
+              "0x0000000000000000000000006b3cb699940a1a1814c71b8260a01eac86f26572",
+              "0x0000000000000000000000000000000000000000000000000000000000000008"
+          ],
+          "data": "0xa11392ad776598cdca9497ec46a0d47087f3dd2d8e9e57acf34aaf727cdf860e",
+          "blockHash": "0x8dc45d6ef30510d569781168369a1661084368553e017abfcc401b4e3e8f4e6c",
+          "blockNumber": "0x266b80c",
+          "blockTimestamp": "0x69d21284",
+          "transactionHash": "0xfc9587a60247efa28906838cbbdf8e883c9607ec086bf97453441892b00f851f",
+          "transactionIndex": "0xc",
+          "logIndex": "0x1c",
+          "removed": false
         */
         for log in logs.iter_mut() {
             log["blockHash"] = transaction["blockHash"].clone();
             log["blockNumber"] = transaction["blockNumber"].clone();
             log["blockTimestamp"] = transaction["blockTimestamp"].clone();
-            log["transactionHash"] = transaction["transactionHash"].clone();
+            log["transactionHash"] = transaction["hash"].clone();
             log["transactionIndex"] = transaction["transactionIndex"].clone();
             log["removed"] = json!(false);
         }
         transaction["logs"] = Value::Array(logs);
-        Ok(Some(transaction))
+        let mut response = Value::Object(serde_json::Map::new());
+        for field in TRANSACTION_RECEIPT_RESPONSE_FIELDS {
+            if field == "transactionHash" {
+                response[field] = transaction["hash"].clone();
+            } else {
+                response[field] = transaction[field].clone();
+            }
+        }
+        Ok(Some(response))
     }
 }
 
 async fn rpc_handler(State(state): State<AppState>, Json(req): Json<JsonRpcRequest>) -> Response {
     let method = req.method.as_str();
     let id = jsonrpc_id(&req);
-    let (client, connection) =
-        match tokio_postgres::connect("host=localhost user=postgres", NoTls).await {
-            std::result::Result::Ok((client, connection)) => (client, connection),
-            Err(e) => {
-                return Json(JsonRpcResponse::<Value>::err(
-                    -32602,
-                    "Connection error",
-                    id,
-                ))
-                .into_response();
-            }
-        };
+    let (client, connection) = match tokio_postgres::connect(&database_url(), NoTls).await {
+        std::result::Result::Ok((client, connection)) => (client, connection),
+        Err(e) => {
+            return Json(JsonRpcResponse::<Value>::err(
+                -32602,
+                "Connection error",
+                id,
+            ))
+            .into_response();
+        }
+    };
     let reqwest_client = reqwest::Client::new();
     tokio::spawn(async move {
         if let Err(e) = connection.await {
@@ -182,6 +226,11 @@ async fn rpc_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
             match get_tx_from_db(&client, &hash).await {
                 std::result::Result::Ok(Some(row)) => {
                     let tx = row_to_json(&row);
+                    // only select fields in eth_getTransactionByHash response
+                    let mut response = Value::Object(serde_json::Map::new());
+                    for field in TRANSACTION_BY_HASH_RESPONSE_FIELDS {
+                        response[field] = tx[field].clone();
+                    }
                     state.tx_cache.insert(hash, tx.clone()).await;
                     return Json(JsonRpcResponse::ok(tx, id)).into_response();
                 }
@@ -217,7 +266,7 @@ async fn rpc_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
                     .into_response();
             }
             let hash = hash.unwrap();
-            let transaction_receipt = get_receipt_from_db(&client, &hash).await;
+            let transaction_receipt = get_receipt_response_from_db(&client, &hash).await;
             let receipt = state.receipt_cache.get(&hash).await;
             if receipt.is_some() {
                 info!("Cache is hit for receipt {hash}");

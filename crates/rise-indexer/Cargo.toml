@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+alloy-primitives = { version = "1.5.7", features = ["rlp"] }
+alloy-rlp = "0.3.15"
 anyhow = "1"
 dotenvy = "0.15"
 futures-util = "0.3"
