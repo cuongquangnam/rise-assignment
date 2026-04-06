@@ -43,6 +43,20 @@ const TRANSACTION_RECEIPT_RESPONSE_FIELDS: [&str; 15] = [
     "to",
     "contractAddress",
 ];
+
+const LOGS_RESPONSE_FIELDS: [&str; 10] = [
+    "address",
+    "topics",
+    "data",
+    "blockHash",
+    "blockNumber",
+    "blockTimestamp",
+    "transactionHash",
+    "transactionIndex",
+    "logIndex",
+    "removed",
+];
+
 #[derive(Clone)]
 struct AppState {
     upstream: String,
@@ -54,6 +68,8 @@ struct AppState {
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
     tracing_subscriber::fmt()
+        .with_file(true)
+        .with_line_number(true)
         .with_env_filter(
             std::env::var("RUST_LOG").unwrap_or_else(|_| "info,rise-rpc=info".to_string()),
         )
@@ -135,14 +151,36 @@ async fn get_receipt_response_from_db(
         )
         .await?;
     let transaction = transaction_result.map(|row| row_to_json(&row));
-    let mut logs: Vec<Value> = logs_result
-        .into_iter()
-        .map(|row| row_to_json(&row))
-        .collect();
     if transaction.is_none() {
         return Err(anyhow::anyhow!("Transaction not found"));
     } else {
         let mut transaction = transaction.unwrap();
+        let mut logs: Vec<Value> = logs_result
+            .into_iter()
+            .map(|row| {
+                let log = row_to_json(&row);
+                let mut response_log = Value::Object(serde_json::Map::new());
+                for field in LOGS_RESPONSE_FIELDS {
+                    if field == "blockHash" {
+                        response_log[field] = transaction["blockHash"].clone();
+                    } else if field == "blockNumber" {
+                        response_log[field] = transaction["blockNumber"].clone();
+                    } else if field == "blockTimestamp" {
+                        response_log[field] = transaction["blockTimestamp"].clone();
+                    } else if field == "transactionHash" {
+                        response_log[field] = transaction["hash"].clone();
+                    } else if field == "transactionIndex" {
+                        response_log[field] = transaction["transactionIndex"].clone();
+                    } else if field == "removed" {
+                        response_log[field] = json!(false);
+                    } else {
+                        response_log[field] = log[field].clone();
+                    }
+                    response_log[field] = log[field].clone();
+                }
+                response_log
+            })
+            .collect();
         /*
           // example log
           "address": "0xa9f8ec6c787208235aec7c6af50f1cfce10319fb",
@@ -169,10 +207,13 @@ async fn get_receipt_response_from_db(
             log["removed"] = json!(false);
         }
         transaction["logs"] = Value::Array(logs);
+        // With `serde_json` feature `preserve_order`, `Map` is an IndexMap: JSON keys serialize in this loop order.
         let mut response = Value::Object(serde_json::Map::new());
         for field in TRANSACTION_RECEIPT_RESPONSE_FIELDS {
             if field == "transactionHash" {
                 response[field] = transaction["hash"].clone();
+            } else if field == "effectiveGasPrice" {
+                response[field] = transaction["gasPrice"].clone();
             } else {
                 response[field] = transaction[field].clone();
             }
@@ -325,7 +366,7 @@ async fn fetch_upstream_result(
 
 pub fn row_to_json(row: &tokio_postgres::Row) -> Value {
     use tokio_postgres::types::Type;
-    let mut map = serde_json::Map::new();
+    let mut map = Value::Object(serde_json::Map::new());
 
     for column in row.columns() {
         let name = column.name();
@@ -347,10 +388,10 @@ pub fn row_to_json(row: &tokio_postgres::Row) -> Value {
         }
         .unwrap_or(Value::Null);
 
-        map.insert(snake_to_camel(name), value);
+        map[snake_to_camel(name)] = value;
     }
 
-    Value::Object(map)
+    map
 }
 
 fn snake_to_camel(s: &str) -> String {

@@ -2,7 +2,8 @@
 
 CREATE TABLE IF NOT EXISTS transactions (
     block_hash TEXT,
-    block_number BIGINT,
+    block_number TEXT,
+    block_timestamp TEXT,
     "from" TEXT,
     gas TEXT,
     gas_price TEXT,
@@ -10,7 +11,7 @@ CREATE TABLE IF NOT EXISTS transactions (
     input TEXT,
     nonce TEXT,
     "to" TEXT,
-    transaction_index BIGINT,
+    transaction_index TEXT,
     value TEXT,
     v TEXT,
     r TEXT,
@@ -19,12 +20,13 @@ CREATE TABLE IF NOT EXISTS transactions (
     gas_used TEXT,
     cumulative_gas_used TEXT,
     logs_bloom TEXT,
-    contract_address TEXT
+    contract_address TEXT,
+    "status" TEXT
 );
 
 CREATE TABLE IF NOT EXISTS logs (
     transaction_hash TEXT NOT NULL,
-    log_index BIGINT NOT NULL,
+    log_index TEXT NOT NULL,
     address TEXT,
     data TEXT,
     topics TEXT[]

@@ -11,15 +11,6 @@ use tokio_postgres::NoTls;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{error, info, warn};
 
-fn hex_to_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let s = String::deserialize(deserializer)?;
-    // Trim potential "0x" prefix and parse
-    i64::from_str_radix(s.trim_start_matches("0x"), 16).map_err(serde::de::Error::custom)
-}
-
 fn hexadecimal_to_i64(hex: &str) -> i64 {
     i64::from_str_radix(hex.strip_prefix("0x").unwrap(), 16).unwrap()
 }
@@ -53,8 +44,7 @@ fn hexadecimal_to_i64(hex: &str) -> i64 {
 #[serde(rename_all = "camelCase")]
 struct EthTransaction {
     block_hash: String,
-    #[serde(deserialize_with = "hex_to_i64")]
-    block_number: i64,
+    block_number: String,
     from: String,
     gas: String,
     gas_price: String,
@@ -63,8 +53,7 @@ struct EthTransaction {
     nonce: String,
     /// Null for contract-creation txs.
     to: Option<String>,
-    #[serde(deserialize_with = "hex_to_i64")]
-    transaction_index: i64,
+    transaction_index: String,
     value: String,
     v: String,
     r: String,
@@ -165,14 +154,14 @@ struct EthReceipt {
     logs_bloom: String,
     #[serde(rename = "contractAddress")]
     contract_address: Option<String>,
+    status: String,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct EthLog {
-    #[serde(rename = "transactionHash")]
     transaction_hash: String,
-    #[serde(rename = "logIndex", deserialize_with = "hex_to_i64")]
-    log_index: i64,
+    log_index: String,
     // removed: bool,
     address: String,
     topics: Vec<String>,
@@ -183,6 +172,8 @@ struct EthLog {
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
     tracing_subscriber::fmt()
+        .with_file(true)
+        .with_line_number(true)
         .with_env_filter(
             std::env::var("RUST_LOG").unwrap_or_else(|_| "info,rise-indexer=info".to_string()),
         )
@@ -294,6 +285,10 @@ async fn backfill_recent_blocks(
         });
         let resp = fetch_rpc(&http_client, http_rpc, req).await?;
         let result = resp.get("result").cloned().unwrap_or(json!(null));
+        let block_timestamp = result
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .unwrap_or("0x0");
         let Some(txs) = result.get("transactions").and_then(|v| v.as_array()) else {
             continue;
         };
@@ -346,6 +341,8 @@ async fn backfill_recent_blocks(
                                 &receipt.cumulative_gas_used,
                                 &receipt.logs_bloom,
                                 &receipt.contract_address,
+                                &receipt.status,
+                                &block_timestamp,
                             ];
                             if let Err(e) = pg
                                     .execute(
@@ -368,8 +365,10 @@ async fn backfill_recent_blocks(
                                         gas_used,
                                         cumulative_gas_used,
                                         logs_bloom,
-                                        contract_address
-                                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)"#,
+                                        contract_address,
+                                        status,
+                                        block_timestamp
+                                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)"#,
                                         params_transaction,
                                     )
                                     .await
@@ -529,9 +528,6 @@ async fn run_shreds_indexer(
                     last_cum_gas_used = 0;
                     current_transaction_index = 0;
                     current_log_index = 0;
-                } else {
-                    current_transaction_index += 1;
-                    current_log_index += 1;
                 }
                 for txw in shred.transactions {
                     // parse hexadecimal to u32
@@ -569,6 +565,7 @@ async fn run_shreds_indexer(
                             "INSERT INTO transactions (
                             block_hash,
                             block_number,
+                            block_timestamp,
                             \"from\",
                             gas,
                             gas_price,
@@ -585,12 +582,14 @@ async fn run_shreds_indexer(
                             gas_used,
                             cumulative_gas_used,
                             logs_bloom,
-                            contract_address
-                            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
+                            contract_address,
+                            \"status\"
+                            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
                             &[
                                 // gonna add blockhash later
                                 &"",
-                                &block_number.clone(),
+                                &format!("{:#x}", block_number),
+                                &format!("{:#x}", shred.block_timestamp),
                                 &txw.transaction.signer,
                                 &txw.transaction.gas,
                                 &txw.transaction.gas_price,
@@ -598,7 +597,7 @@ async fn run_shreds_indexer(
                                 &txw.transaction.input,
                                 &txw.transaction.nonce,
                                 &txw.transaction.to,
-                                &current_transaction_index,
+                                &format!("{:#x}", current_transaction_index),
                                 &txw.transaction.value,
                                 &txw.transaction.v,
                                 &txw.transaction.r,
@@ -609,6 +608,7 @@ async fn run_shreds_indexer(
                                 // calculate logs bloom later
                                 &"",
                                 &contract_address,
+                                &txw.receipt.status,
                             ],
                         )
                         .await {
@@ -626,7 +626,7 @@ async fn run_shreds_indexer(
                             ) VALUES ($1, $2, $3, $4, $5)",
                                 &[
                                     &txw.transaction.hash,
-                                    &current_log_index,
+                                    &format!("{:#x}", current_log_index),
                                     &log.address,
                                     &log.data,
                                     &log.topics,
@@ -663,10 +663,11 @@ async fn run_shreds_indexer(
                             latest_finished_block
                         );
                         // add more information about the transaction
+                        let block_number_hex = format!("{:#x}", *block_number);
                         client
                             .execute(
                                 "UPDATE transactions SET block_hash = $1, logs_bloom = $2 WHERE block_number = $3",
-                                &[&block_hash.clone(), &logs_bloom.clone(), &block_number],
+                                &[&block_hash.clone(), &logs_bloom.clone(), &block_number_hex],
                             )
                             .await?;
                         blocks_to_remove.push(*block_number);
