@@ -1,9 +1,8 @@
 use alloy_primitives::Address;
-use anyhow::{anyhow, Context};
+use anyhow::Context;
 use futures_util::{SinkExt, StreamExt};
 use rise_common::{database_url, WatchNewHeadsNotification, WatchShredNotification};
 use serde::Deserialize;
-use serde::Deserializer;
 use serde_json::json;
 use std::sync::mpsc;
 use tokio_postgres::types::ToSql;
@@ -179,45 +178,32 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let db_path = parse_arg("--db-path").unwrap_or_else(|| "./rise.db".to_string());
     let http_rpc = std::env::var("RISE_HTTP_RPC")
         .unwrap_or_else(|_| "https://testnet.riselabs.xyz".to_string());
     let ws_url = std::env::var("RISE_SHREDS_WS")
         .unwrap_or_else(|_| "wss://testnet.riselabs.xyz/ws".to_string());
 
-    info!("Connecting DB at {db_path}");
+    info!("Connecting to shreds websocket: {ws_url}");
+    let (first_blk_sender, first_blk_receiver) = tokio::sync::mpsc::channel(1);
 
-    let (first_blk_sender, first_blk_receiver) = mpsc::channel();
-
-    tokio::spawn(async move {
-        if let Err(e) = backfill_recent_blocks(&http_rpc, None, first_blk_receiver).await {
-            warn!("Backfill failed (continuing to shreds): {e:?}");
-        }
+    let backfill_task = tokio::spawn(async move {
+        backfill_recent_blocks(&http_rpc, None, first_blk_receiver)
+            .await
+            .unwrap()
     });
 
-    info!("Connecting to shreds websocket: {ws_url}");
-    loop {
-        match run_shreds_indexer(&ws_url, first_blk_sender.clone()).await {
-            Ok(()) => {}
-            Err(e) => {
-                error!("Shreds indexer stopped: {e:?}");
-                // PoC-friendly debug: print backtrace when `RUST_BACKTRACE=1` is enabled.
-            }
-        }
-        // Basic reconnect loop for PoC.
-        info!("Reconnecting in 60s...");
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-    }
-}
+    let shreds_task = tokio::spawn(async move {
+        run_shreds_indexer(&ws_url, first_blk_sender.clone())
+            .await
+            .unwrap()
+    });
 
-fn parse_arg(name: &str) -> Option<String> {
-    let mut it = std::env::args().skip(1);
-    while let Some(arg) = it.next() {
-        if arg == name {
-            return it.next();
-        }
+    if let Err(e) = tokio::try_join!(backfill_task, shreds_task) {
+        error!("Backfill or shreds indexer failed: {e:?}");
+        error!("exiting the program");
     }
-    None
+
+    Ok(())
 }
 
 async fn fetch_rpc(
@@ -235,18 +221,47 @@ async fn fetch_rpc(
     Ok(json)
 }
 
-async fn rpc_result_from_value(v: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
-    v.get("result")
-        .cloned()
-        .ok_or_else(|| anyhow!("upstream response missing result field: {v}"))
+async fn fetch_tx(
+    client: &reqwest::Client,
+    http_rpc: &str,
+    tx_hash: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let req = json!({
+      "jsonrpc":"2.0",
+      "id": 1,
+      "method":"eth_getTransactionByHash",
+      "params":[tx_hash]
+    });
+    let resp = fetch_rpc(client, http_rpc, req).await?;
+    let result = resp.get("result").cloned().unwrap_or(json!(null));
+    Ok(result)
+}
+
+async fn fetch_receipt(
+    client: &reqwest::Client,
+    http_rpc: &str,
+    tx_hash: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let req = json!({
+      "jsonrpc":"2.0",
+      "id": 1,
+      "method":"eth_getTransactionReceipt",
+      "params":[tx_hash]
+    });
+    let resp = fetch_rpc(client, http_rpc, req).await?;
+    let result = resp.get("result").cloned().unwrap_or(json!(null));
+    Ok(result)
 }
 
 async fn backfill_recent_blocks(
     http_rpc: &str,
     backfill_depth: Option<i64>,
-    first_blk_receiver: mpsc::Receiver<i64>,
+    mut first_blk_receiver: tokio::sync::mpsc::Receiver<i64>,
 ) -> anyhow::Result<()> {
-    let latest_blk = first_blk_receiver.recv()?;
+    let latest_blk = first_blk_receiver
+        .recv()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("Failed to receive latest block"))?;
     let http_client = reqwest::Client::new();
     let pg_url = database_url();
     let (pg, pg_connection) = tokio_postgres::connect(&pg_url, NoTls)
@@ -274,6 +289,7 @@ async fn backfill_recent_blocks(
     // For PoC, do sequential blocks to keep it simple.
     let mut last_log_blk = std::time::Instant::now();
     for b in (start..latest_blk).rev() {
+        // to avoid rate_limiting
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 
         let block_hex = format!("{:#x}", b);
@@ -302,6 +318,9 @@ async fn backfill_recent_blocks(
             let http_client = http_client.clone();
             let http_rpc = http_rpc.to_string();
             let tx_hash = tx_hash.to_string();
+
+            // avoid rate_limiting
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
             match fetch_tx(&http_client, &http_rpc, &tx_hash).await {
                 Ok(tx_val) => {
@@ -415,41 +434,9 @@ async fn backfill_recent_blocks(
     Ok(())
 }
 
-async fn fetch_tx(
-    client: &reqwest::Client,
-    http_rpc: &str,
-    tx_hash: &str,
-) -> anyhow::Result<serde_json::Value> {
-    let req = json!({
-      "jsonrpc":"2.0",
-      "id": 1,
-      "method":"eth_getTransactionByHash",
-      "params":[tx_hash]
-    });
-    let resp = fetch_rpc(client, http_rpc, req).await?;
-    let result = resp.get("result").cloned().unwrap_or(json!(null));
-    Ok(result)
-}
-
-async fn fetch_receipt(
-    client: &reqwest::Client,
-    http_rpc: &str,
-    tx_hash: &str,
-) -> anyhow::Result<serde_json::Value> {
-    let req = json!({
-      "jsonrpc":"2.0",
-      "id": 1,
-      "method":"eth_getTransactionReceipt",
-      "params":[tx_hash]
-    });
-    let resp = fetch_rpc(client, http_rpc, req).await?;
-    let result = resp.get("result").cloned().unwrap_or(json!(null));
-    Ok(result)
-}
-
 async fn run_shreds_indexer(
     ws_url: &str,
-    first_blk_received: mpsc::Sender<i64>,
+    first_blk_received: tokio::sync::mpsc::Sender<i64>,
 ) -> anyhow::Result<()> {
     let (ws_stream, _) = connect_async(ws_url)
         .await
@@ -520,7 +507,7 @@ async fn run_shreds_indexer(
                 let block_number = shred.block_number as i64;
                 if !first_shred_received {
                     first_shred_received = true;
-                    first_blk_received.send(block_number).unwrap();
+                    first_blk_received.send(block_number).await.unwrap();
                 }
                 if block_number > curr_block {
                     latest_finished_block = curr_block;

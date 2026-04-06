@@ -5,11 +5,11 @@ This repository contains a proof-of-concept Rust indexer + JSON-RPC server for R
 Goal:
 - Avoid repeated calls to `https://testnet.riselabs.xyz` by caching `eth_getTransactionByHash` and `eth_getTransactionReceipt` results.
 - Index real-time transactions using the RISE shreds websocket stream (`wss://testnet.riselabs.xyz/ws`).
-- Best-effort backfill for a configurable recent range.
+- Best-effort backfill.
 
 ## Components
 
-- `rise-indexer`: Connects to the RISE shreds websocket and writes transaction/receipt data into a local embedded `sled` KV store.
+- `rise-indexer`: Connects to the RISE shreds websocket and writes transaction/receipt data into a local postgres database.
 - `rise-rpc`: Exposes an Ethereum JSON-RPC HTTP endpoint and serves:
   - `eth_getTransactionByHash` (cache-first)
   - `eth_getTransactionReceipt` (cache-first)
@@ -17,25 +17,15 @@ Goal:
 
 ## Quickstart
 
-1. Create a virtual environment (optional) and ensure you have Rust installed.
-2. Start the indexer:
-   - `cargo run -p rise-indexer -- --db-path ./rise.db`
-   - optional: disable startup backfill with `-- --no-backfill`
-3. Start the RPC server:
-   - `cargo run -p rise-rpc -- --db-path ./rise.db --listen 0.0.0.0:8545`
+To run this in Docker: 
+docker compose down -v && docker compose up --build -d
 
-## Notes
+After the container is up, you can execute the rpc at the endpoint: http://0.0.0.0:8545
 
-- Reorg handling, deep correctness guarantees, and advanced indexing are out of scope (PoC only).
-- Cache entries inserted from shreds may be incomplete; on cache “miss” or “incomplete”, the server falls back to upstream and stores the full upstream result.
+## Future improvements
 
-- Backfill is best-effort: it queries `eth_getBlockByNumber` for a recent range and then fetches tx + receipt from upstream.
+- Currently the code is inserting into the Postgres database whenever there is a new info. In the future, we need to insert in batches instead of doing this.
 
-### Websocket + RPC endpoints
-- Upstream JSON-RPC (HTTP): `https://testnet.riselabs.xyz`
-- Shreds websocket (WSS): `wss://testnet.riselabs.xyz/ws` (see: https://docs.risechain.com/docs/builders/shreds/watching-events)
+- Better handling of error when querying testnet rpc when backfilling.
 
-## References
-
-- RISE shreds watching events: https://docs.risechain.com/docs/builders/shreds/watching-events
-
+- Should use params [block_number, true] instead of [block_number, false] when querying eth_blockByNumber for backfilling

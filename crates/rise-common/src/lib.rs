@@ -35,17 +35,8 @@ impl<T: Serialize> JsonRpcResponse<T> {
     pub fn ok(result: T, id: Value) -> Self {
         Self {
             jsonrpc: "2.0",
+            id,
             result: Some(result),
-            id,
-            error: None,
-        }
-    }
-
-    pub fn ok_null(id: Value) -> Self {
-        Self {
-            jsonrpc: "2.0",
-            result: None,
-            id,
             error: None,
         }
     }
@@ -53,8 +44,8 @@ impl<T: Serialize> JsonRpcResponse<T> {
     pub fn err(code: i64, message: impl Into<String>, id: Value) -> Self {
         Self {
             jsonrpc: "2.0",
-            result: None,
             id,
+            result: None,
             error: Some(JsonRpcError {
                 code,
                 message: message.into(),
