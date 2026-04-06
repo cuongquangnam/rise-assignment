@@ -20,6 +20,10 @@ Goal:
 To run this in Docker: 
 docker compose down -v && docker compose up --build -d
 
+Note: you may need to set: 
+	"experimental": "enabled"
+in your ~/.json/config.json file
+
 After the container is up, you can execute the rpc at the endpoint: http://0.0.0.0:8545
 
 ## Future improvements
