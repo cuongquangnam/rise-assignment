@@ -28,4 +28,4 @@ After the container is up, you can execute the rpc at the endpoint: http://0.0.0
 
 - Better handling of error when querying testnet rpc when backfilling.
 
-- Should use params [block_number, true] instead of [block_number, false] when querying eth_blockByNumber for backfilling
+- Should use params [block_number, true] instead of [block_number, false] when querying eth_getBlockByNumber for backfilling
